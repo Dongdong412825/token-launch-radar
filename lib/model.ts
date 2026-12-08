@@ -26,6 +26,12 @@
 //   chains     = 1 + 0.03 x min(chains - 1, 5): a protocol live on more chains reaches more farmers
 //   implied    = max(1, round(base x growthMult x maturity x chains))
 //
+// Two additive readings sit beside that value and never change it: a risk score (see RiskInfo —
+// age, chain count, TVL size, 7-day move and category, all from the snapshot) and an implied-value
+// range (see valuationRange — the spread widens with the protocol's 7-day move and its category
+// factor). The dashboard shows both, plus a return simulator, a protocol comparison, a key-dates
+// timeline and CSV export, all computed in the page from the same snapshot figures.
+//
 // The dashboard states this formula and shows each row's components, so a reader can check any
 // number on the board against the snapshot figures it came from.
 
@@ -108,6 +114,38 @@ export interface FarmStep {
   time: string;
 }
 
+/**
+ * A protocol's risk, derived from the snapshot's own figures only — no outside data, no
+ * hand-kept list of names. Five components, each 0..100, combined with fixed weights:
+ *
+ *   age      (25%): young protocols are unproven; a protocol listed 3+ years with no token
+ *                   may never launch at all, so the age curve is U-shaped (young and stale
+ *                   both score high, 1–2 years scores lowest)
+ *   chains   (20%): one chain is a concentration risk; more chains spread it
+ *   size     (25%): small TVL is fragile — one large withdrawal moves it a lot
+ *   growth   (20%): a sharp 7-day TVL move either way is volatility; a fall adds more
+ *   category (10%): a category whose tokens trade far from the global anchor multiple is
+ *                   priced unusually, so its valuation is less certain
+ *
+ * The score is the weighted sum, 0..100. Level: low < 35, medium 35..54, high >= 55.
+ * `top_factor` names the component that contributed most, and `note` says in plain language
+ * what that factor means for a farmer. The score never changes the implied value: it is a
+ * separate, additive reading of the same snapshot figures.
+ */
+export interface RiskInfo {
+  score: number;
+  level: 'low' | 'medium' | 'high';
+  note: string;
+  top_factor: 'age' | 'chains' | 'size' | 'growth' | 'category';
+}
+
+/** A protocol's implied-value range: the board's single value, with a low and a high around it. */
+export interface ValuationRange {
+  low: number;
+  base: number;
+  high: number;
+}
+
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
   rank: number;
@@ -124,6 +162,10 @@ export interface BoardRow {
   token_status: 'pre-token';
   age_days: number | null;
   implied_value_usd: number;
+  /** The board's single implied value, with a low/high range around it (base is unchanged). */
+  valuation_range: ValuationRange;
+  /** The protocol's risk, from the snapshot's own figures (see RiskInfo). */
+  risk: RiskInfo;
   model: {
     anchor_ratio: number;
     category_factor: number;
@@ -149,6 +191,14 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
+  /** Low/base/high implied value; base is the board's single implied value, unchanged. */
+  val_low: number;
+  val_high: number;
+  /** Risk score 0..100, level, plain-language note and top factor (see RiskInfo). */
+  risk_score: number;
+  risk_level: 'low' | 'medium' | 'high';
+  risk_note: string;
+  risk_top_factor: string;
   anchor_ratio: number;
   category_factor: number;
   growth_multiplier: number;
@@ -277,6 +327,83 @@ export function impliedValue(
   return { implied, growthPct, growthMult, maturityMult, chainMult, catFactor, age };
 }
 
+/** The five risk components (0..100 each) for one protocol, from the snapshot's own figures. */
+export function riskComponents(
+  protocol: SnapshotProtocol,
+  age: number | null,
+  catFactor: number,
+): { age: number; chains: number; size: number; growth: number; category: number } {
+  const ageRisk =
+    age === null ? 40 : age < 90 ? 70 : age < 365 ? 40 : age < 730 ? 20 : age < 1095 ? 30 : 45;
+  const chainRisk =
+    protocol.chains.length <= 1 ? 60 : protocol.chains.length === 2 ? 35 : protocol.chains.length === 3 ? 20 : 10;
+  const sizeRisk =
+    protocol.tvl_usd < 10_000_000 ? 75 : protocol.tvl_usd < 50_000_000 ? 45 : protocol.tvl_usd < 250_000_000 ? 30 : 15;
+  const g = protocol.change_7d;
+  const mag = g === null ? 25 : Math.abs(g) >= 30 ? 80 : Math.abs(g) >= 15 ? 50 : Math.abs(g) >= 5 ? 30 : 15;
+  const growthRisk = g !== null && g < -5 ? Math.min(100, mag + 10) : mag;
+  const dev = Math.abs(catFactor - 1);
+  const categoryRisk = dev >= 0.4 ? 50 : dev >= 0.2 ? 35 : 20;
+  return { age: ageRisk, chains: chainRisk, size: sizeRisk, growth: growthRisk, category: categoryRisk };
+}
+
+/** The risk weights, in the same order as riskComponents: age, chains, size, growth, category. */
+export const RISK_WEIGHTS = { age: 0.25, chains: 0.2, size: 0.25, growth: 0.2, category: 0.1 };
+
+/** Plain-language notes for each risk factor, filled with the protocol's own figures. */
+function riskNoteFor(factor: RiskInfo['top_factor'], p: SnapshotProtocol, age: number | null): string {
+  if (factor === 'age') {
+    if (age === null) return 'Listing date unknown — no track record to judge it by.';
+    if (age < 90) return `Listed only ${age} days ago — little track record yet.`;
+    if (age < 365) return `Listed ${age} days ago — still a short track record.`;
+    if (age >= 1095) return `Listed over ${Math.floor(age / 365)} years with no token — it may never launch one.`;
+    return `Listed ${age} days ago with no token — a solid track record, which keeps risk down.`;
+  }
+  if (factor === 'chains') return 'Runs on a single chain — one chain\u2019s outage or fee spike hits everything.';
+  if (factor === 'size') return 'Small TVL — a single large withdrawal moves it a lot.';
+  if (factor === 'growth') {
+    if (p.change_7d === null) return 'No 7-day TVL change reported — its recent direction is unknown.';
+    if (p.change_7d < -5) return `TVL fell ${Math.abs(p.change_7d).toFixed(1)}% in 7 days — money is leaving.`;
+    return `TVL moved ${Math.abs(p.change_7d).toFixed(1)}% in 7 days — sharp moves cut both ways.`;
+  }
+  return 'Its category trades at an unusual multiple — the valuation is less certain.';
+}
+
+/** One protocol's risk: the weighted score, its level, and the plain-language note. */
+export function riskOf(protocol: SnapshotProtocol, age: number | null, catFactor: number): RiskInfo {
+  const c = riskComponents(protocol, age, catFactor);
+  const parts: [RiskInfo['top_factor'], number][] = [
+    ['age', c.age * RISK_WEIGHTS.age],
+    ['chains', c.chains * RISK_WEIGHTS.chains],
+    ['size', c.size * RISK_WEIGHTS.size],
+    ['growth', c.growth * RISK_WEIGHTS.growth],
+    ['category', c.category * RISK_WEIGHTS.category],
+  ];
+  const score = Math.round(Math.min(100, Math.max(0, parts.reduce((s, p) => s + p[1], 0))));
+  let top = parts[0]!;
+  for (const p of parts) if (p[1] > top[1]) top = p;
+  const level: RiskInfo['level'] = score < 35 ? 'low' : score < 55 ? 'medium' : 'high';
+  return { score, level, note: riskNoteFor(top[0], protocol, age), top_factor: top[0] };
+}
+
+/**
+ * The implied-value range around the board's single value: the spread widens with the
+ * protocol's 7-day move and with how far its category factor sits from 1, so a fast-moving or
+ * unusually priced protocol carries a wider range. Base is the board's value, unchanged.
+ */
+export function valuationRange(implied: number, growthPct: number, catFactor: number): ValuationRange {
+  const spread = clamp(
+    0.3 + 0.004 * Math.abs(growthPct) + 0.25 * Math.abs(catFactor - 1),
+    0.3,
+    0.55,
+  );
+  return {
+    low: Math.max(1, Math.round(implied * (1 - spread))),
+    base: implied,
+    high: Math.round(implied * (1 + spread * 1.5)),
+  };
+}
+
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
@@ -360,6 +487,8 @@ export function buildBoard(
     token_status: 'pre-token' as const,
     age_days: s.age,
     implied_value_usd: s.implied,
+    valuation_range: valuationRange(s.implied, s.growthPct, s.catFactor),
+    risk: riskOf(s.p, s.age, s.catFactor),
     model: {
       anchor_ratio: cal.anchor_ratio,
       category_factor: round4(s.catFactor),
@@ -548,6 +677,12 @@ export function radarRow(row: BoardRow, watchlist: Set<string>): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
+    val_low: row.valuation_range.low,
+    val_high: row.valuation_range.high,
+    risk_score: row.risk.score,
+    risk_level: row.risk.level,
+    risk_note: row.risk.note,
+    risk_top_factor: row.risk.top_factor,
     anchor_ratio: row.model.anchor_ratio,
     category_factor: row.model.category_factor,
     growth_multiplier: row.model.growth_multiplier,
